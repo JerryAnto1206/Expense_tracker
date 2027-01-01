@@ -25,7 +25,7 @@ summary{cursor:pointer}
 #busy .card{background:var(--bg);margin:20px;text-align:center}
 .sheet:not([hidden]){position:fixed;inset:0;background:var(--bg);overflow:auto;z-index:15;padding:24px 16px;text-align:center}
 </style>
-<div class="center"><small class="ver">Version 1.0.4</small></div>
+<div class="center"><small class="ver">Version 1.0.5</small></div>
 <div id="login" class="card center" hidden>
   <h2>My Expenses</h2>
   <p>Sign in with Google to read your bank alert emails. Access is read-only.</p>
@@ -65,9 +65,9 @@ summary{cursor:pointer}
   <input type="date" id="day"> <button id="cash">Add cash</button><br>
   <input id="newcat" placeholder="New category"> <button id="addcat">Add category</button>
 </details>
-<details class="card"><summary>Unread emails</summary><div id="unread"></div></details>
+<details class="card"><summary>Unread emails</summary><button id="copyunread">Copy samples</button><div id="unread"></div></details>
 </div>
-<div class="center"><small class="ver">Version 1.0.4</small></div>
+<div class="center"><small class="ver">Version 1.0.5</small></div>
 <script src="https://accounts.google.com/gsi/client"></script>
 <script>
 const BANKS = ['alerts@hdfcbank.bank.in','transactionalert@indusind.com','alerts@axis.bank.in','customernotification@icici.bank.in'];
@@ -153,6 +153,25 @@ function parse(text, when) {
   return null;
 }
 
+// Fallback for other formats, e.g. "INR 250.00 spent on your card XX1234 at SHOP on 02-01-27"
+function generic(text, msg, sender, id) {
+  const m = text.match(/(?:\bRs\.?|\bINR|₹)\s*([\d,]+(?:\.\d{1,2})?)/i);
+  if (!m) return null;
+  const near = text.slice(Math.max(0, m.index - 150), m.index + 200);
+  if (/\b(otp is|is your otp|declined|failed|unsuccessful|will be (auto[- ])?(debited|credited)|statement|amount due|minimum due|due date|requested money)\b/i.test(near)) return null;
+  const verb = near.match(/\b(debited|spent|withdrawn|paid|purchase|used for|transaction of|txn of)\b|\b(credited|received|refund(?:ed)?)\b/i);
+  if (!verb || !(paise(m[1]) > 0)) return null;
+  const d = new Date(msg.date);
+  const bank = sender.match(/hdfc|icici|axis|indusind/i)?.[0].toUpperCase() || 'Bank';
+  const last4 = text.match(/(?:ending(?: in| with)?|a\/c(?: no\.?)?|account|card)\s*(?:number\s*)?[:\s]*[xX*]*(\d{3,4})\b|\bXX(\d{3,4})\b/i);
+  const who = text.slice(m.index).match(/(?:towards(?: VPA)?|\bto VPA|\bat|\bto|Info:|Merchant(?: Name)?:|Transaction Info:)\s+(.{2,60}?)(?=\s+on\s|\.\s|\s+Avl|\s+Available|$)/i);
+  const payee = (who?.[1] || msg.subject || 'Unknown payee').trim();
+  return {id: 'g_' + id, date: `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`,
+    time: d.toLocaleTimeString('en-IN', {hour:'2-digit', minute:'2-digit'}), paise: paise(m[1]),
+    payee, key: payee.toLowerCase(), method: bank + ' ' + (last4 ? last4[1] || last4[2] : '') + ' (auto-read)',
+    income: !!verb[2]};
+}
+
 async function call(tool, input) {
   const r = await mcp.callTool('Gmail', tool, input);
   return typeof r.payload === 'string' ? JSON.parse(r.payload) : r.payload;
@@ -198,19 +217,24 @@ async function sync(a, b) {   // months as 'YYYY-MM'
         const text = raw.replace(/\*(?=Rs|INR)/g,'').replace(/\s+/g,' ');
         const when = (forwarded && raw.match(/Date:.*?(\d{1,2}:\d\d\s*[ap]m)/i)?.[1]) ||
           new Date(msg.date).toLocaleTimeString('en-IN',{hour:'2-digit',minute:'2-digit'});
-        const t = parse(text, when);
+        const t = parse(text, when) || generic(text, msg, sender, head.id);
         if (t) { found.set(t.id, forwarded ? {...t, method:t.method+' (forwarded)'} : t); done.add(head.id); }
-        else if (/debited|spent|credited/i.test(text)) missed.push(msg.subject || text.slice(0,120));
+        else if (/debit|spent|credit/i.test(text)) {
+          // hide long numbers and email/UPI ids so a sample is safe to share
+          const clean = text.replace(/\S+@\S+/g, '***@***').replace(/\d{6,}/g, '######');
+          const at = Math.max(0, clean.search(/Rs\.?\s*\d|INR|₹/i) - 150);
+          missed.push(`${msg.subject} | ${clean.slice(at, at + 350)}`);
+        }
       }
       token = page.nextPageToken;
     } while (token);
     if (mine !== run) return;
-    unread = [...new Set([...unread, ...missed])];
+    unread = missed;
     store();
     localStorage.setItem('unread:' + root, JSON.stringify(unread));
     const ranges = loaded().filter(r => r !== `${a} to ${b}`);
     localStorage.setItem('loaded:' + root, JSON.stringify([...ranges, `${a} to ${b}`]));
-    el('status').textContent = `${mail.filter(inRange).length} transactions in view. Loaded ${a} to ${b}.`;
+    el('status').textContent = `Loaded ${a} to ${b}: ${found.size} new transactions, ${missed.length} not recognised. ${mail.filter(inRange).length} in the month shown.` + (mail.length && !mail.filter(inRange).length ? ' Tap ‹ for earlier months.' : '');
   } catch (e) {
     if (mine !== run) return;
     store();
@@ -400,7 +424,7 @@ el('next').onclick = () => step(1);
 el('mon').onchange = el('year').onchange = reload;
 ['fcat','search'].forEach(id => el(id).oninput = render);
 document.querySelectorAll('[data-go]').forEach(b => b.onclick = () => { view = b.dataset.go; render(); });
-el('sync').onclick = () => loaded().length ? withToken(() => sync(monthsAgo(1), monthsAgo(0))) : (el('pick').hidden = false);
+el('sync').onclick = () => loaded().length ? withToken(() => sync([monthsAgo(1), ...loaded().map(r => r.slice(0, 7))].sort()[0], monthsAgo(0))) : (el('pick').hidden = false);
 el('clear').onclick = () => { el('fcat').value = el('search').value = ''; picked.clear(); render(); };
 el('pickall').onclick = () => { picked.clear(); render(); };
 el('picknone').onclick = () => { el('accounts').querySelectorAll('input').forEach(c => picked.add(c.value)); render(); };
@@ -457,7 +481,7 @@ const gmailAdapter = {
     const header = n => m.payload.headers.find(h => h.name.toLowerCase() === n)?.value || '';
     const html = body(m.payload, 'text/html');
     const text = body(m.payload, 'text/plain') ||
-      new DOMParser().parseFromString(html.replace(/<(br|\/p|\/div|\/tr)[^>]*>/gi, '$&\n'), 'text/html').body.textContent;
+      new DOMParser().parseFromString(html.replace(/<(style|script)[\s\S]*?<\/\1>/gi, '').replace(/<(br|\/p|\/div|\/tr|\/td)[^>]*>/gi, '$&\n'), 'text/html').body.textContent;
     return {payload: {sender: header('from'), subject: header('subject'), date: Number(m.internalDate), plaintextBody: text}};
   }
 };
@@ -542,10 +566,14 @@ el('recover').onclick = () => {
   withToken(() => sync(a, b));
 };
 
+el('copyunread').onclick = async () => {
+  await navigator.clipboard.writeText(unread.slice(0, 8).join('\n\n'));
+  el('copyunread').textContent = 'Copied';
+};
 el('signin').onclick = () => askGoogle({prompt: 'select_account'});
 el('signout').onclick = () => { localStorage.removeItem('session'); location.reload(); };  // saved data stays
 
-const VERSION = '1.0.4';
+const VERSION = '1.0.5';
 document.querySelectorAll('.ver').forEach(e => e.textContent = 'Version ' + VERSION);
 const session = JSON.parse(localStorage.getItem('session') || 'null');
 if (session) {
