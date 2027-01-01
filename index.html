@@ -23,8 +23,9 @@ summary{cursor:pointer}
 @media (prefers-reduced-motion:no-preference){.anim #list>*{animation:up .35s ease-out}.anim .ring{animation:spin .6s ease-out}.anim .bar{transform-origin:bottom;animation:grow .5s ease-out}details[open]>:not(summary){animation:up .25s ease-out}}
 #busy:not([hidden]){display:grid;place-items:center;position:fixed;inset:0;background:rgba(0,0,0,.65);z-index:20}
 #busy .card{background:var(--bg);margin:20px;text-align:center}
+.sheet:not([hidden]){position:fixed;inset:0;background:var(--bg);overflow:auto;z-index:15;padding:24px 16px;text-align:center}
 </style>
-<div class="center"><small class="ver">Version 1.0.3</small></div>
+<div class="center"><small class="ver">Version 1.0.4</small></div>
 <div id="login" class="card center" hidden>
   <h2>My Expenses</h2>
   <p>Sign in with Google to read your bank alert emails. Access is read-only.</p>
@@ -32,8 +33,18 @@ summary{cursor:pointer}
   <p id="loginmsg"></p>
 </div>
 <div id="app" hidden>
+<div id="pick" class="sheet" hidden><h3>How many months should I load?</h3>
+  <button data-months="1">1</button> <button data-months="3">3</button> <button data-months="6">6</button> <button data-months="12">12</button>
+  <p><input type="number" id="nmonths" min="1" max="60" placeholder="Custom months"> <button id="loadn">Load</button></p></div>
+<div id="profile" class="sheet" hidden><button id="closeprofile">← Back</button><h3>Profile</h3>
+  <p id="pmail"></p><input id="pname" placeholder="Your name"> <button id="savename">Save name</button>
+  <h4>Recover transactions</h4>
+  <p>From <select id="fm"></select> <select id="fy"></select></p>
+  <p>To <select id="tm"></select> <select id="ty"></select></p>
+  <button id="recover">Recover</button><p><small id="loaded"></small></p>
+  <button id="signout">Sign out</button></div>
 <div id="busy" role="status" hidden><div class="card"><b>Fetching transactions from your mail…</b><p id="busytext"></p></div></div>
-<div class="row"><small id="who_am_i"></small><button id="signout">Sign out</button></div>
+<div class="row"><small id="who_am_i"></small><button id="profilebtn">Profile</button></div>
 <div class="row"><button id="prev" aria-label="Previous month">‹</button><select id="mon"></select><select id="year"></select><button id="next" aria-label="Next month">›</button><button id="sync" disabled>Sync</button></div>
 <div><select id="range" aria-label="Date filter"><option value="">Month / year</option><option value="3">Last 3 months</option><option value="6">Last 6 months</option><option value="all">All time</option><option value="custom">Custom dates</option></select>
 <span id="custom" hidden><input type="date" id="from" aria-label="Start date"> <input type="date" id="to" aria-label="End date"></span></div>
@@ -56,7 +67,7 @@ summary{cursor:pointer}
 </details>
 <details class="card"><summary>Unread emails</summary><div id="unread"></div></details>
 </div>
-<div class="center"><small class="ver">Version 1.0.3</small></div>
+<div class="center"><small class="ver">Version 1.0.4</small></div>
 <script src="https://accounts.google.com/gsi/client"></script>
 <script>
 const BANKS = ['alerts@hdfcbank.bank.in','transactionalert@indusind.com','alerts@axis.bank.in','customernotification@icici.bank.in'];
@@ -147,21 +158,17 @@ async function call(tool, input) {
   return typeof r.payload === 'string' ? JSON.parse(r.payload) : r.payload;
 }
 
-async function sync() {
+async function sync(a, b) {   // months as 'YYYY-MM'
   if (!mcp) return;
   const mine = ++run;
   el('sync').disabled = true;
   el('status').textContent = 'Reading emails…';
-  const month = period(), y = +el('year').value, mo = +el('mon').value;
   // forwarded mail carries the bank address only in its body
   const from = [...BANKS.map(a => 'from:' + a), ...BANKS.map(a => '"' + a + '"')].join(' ');
-  const [a, b] = range(), day = d => `${d.getFullYear()}/${pad(d.getMonth()+1)}/${pad(d.getDate())}`;
-  let query = `{${from}}`;
-  if (a > '0000') query += ` after:${day(new Date(+a.slice(0,4), (+a.slice(5,7) || 1) - 2, 1))}`;  // include the month before
-  if (b < '9999') {
-    const end = b.endsWith('~') ? new Date(y, mo || 12, 8) : new Date(new Date(b).getTime() + 8*86400000);
-    query += ` before:${day(end)}`;
-  }
+  const day = d => `${d.getFullYear()}/${pad(d.getMonth()+1)}/${pad(d.getDate())}`;
+  const [ay, am] = a.split('-').map(Number), [by, bm] = b.split('-').map(Number);
+  // a week past the end month catches alerts that arrive late
+  const query = `{${from}} after:${day(new Date(ay, am-1, 1))} before:${day(new Date(by, bm, 8))}`;
 
   const found = new Map(), missed = [];
   const done = new Set(JSON.parse(localStorage.getItem('done:' + root) || '[]'));  // emails already handled
@@ -198,9 +205,12 @@ async function sync() {
       token = page.nextPageToken;
     } while (token);
     if (mine !== run) return;
-    unread = missed;
+    unread = [...new Set([...unread, ...missed])];
     store();
-    el('status').textContent = `${mail.filter(inRange).length} email transactions found.`;
+    localStorage.setItem('unread:' + root, JSON.stringify(unread));
+    const ranges = loaded().filter(r => r !== `${a} to ${b}`);
+    localStorage.setItem('loaded:' + root, JSON.stringify([...ranges, `${a} to ${b}`]));
+    el('status').textContent = `${mail.filter(inRange).length} transactions in view. Loaded ${a} to ${b}.`;
   } catch (e) {
     if (mine !== run) return;
     store();
@@ -340,7 +350,7 @@ function render() {
       '</div><button>Load last 6 months</button>';
     const [back, load] = head.querySelectorAll('button');
     back.onclick = () => { view = focus.field === 'category' ? 'cat' : 'mer'; render(); };
-    load.onclick = () => { el('range').value = '6'; el('custom').hidden = true; sync(); };
+    load.onclick = () => { el('range').value = '6'; el('custom').hidden = true; withToken(() => sync(monthsAgo(5), monthsAgo(0))); };
     el('list').append(head);
   }
   for (const t of items) {
@@ -376,7 +386,7 @@ function render() {
   }
 }
 
-const reload = () => { el('range').value = ''; el('custom').hidden = true; render(); sync(); };
+const reload = () => { el('range').value = ''; el('custom').hidden = true; render(); };
 const step = by => {
   let m = (+el('mon').value || now.getMonth()+1) + by, y = +el('year').value;
   if (m < 1) { m = 12; y--; }
@@ -390,13 +400,13 @@ el('next').onclick = () => step(1);
 el('mon').onchange = el('year').onchange = reload;
 ['fcat','search'].forEach(id => el(id).oninput = render);
 document.querySelectorAll('[data-go]').forEach(b => b.onclick = () => { view = b.dataset.go; render(); });
-el('sync').onclick = sync;
+el('sync').onclick = () => loaded().length ? withToken(() => sync(monthsAgo(1), monthsAgo(0))) : (el('pick').hidden = false);
 el('clear').onclick = () => { el('fcat').value = el('search').value = ''; picked.clear(); render(); };
 el('pickall').onclick = () => { picked.clear(); render(); };
 el('picknone').onclick = () => { el('accounts').querySelectorAll('input').forEach(c => picked.add(c.value)); render(); };
 el('range').onchange = el('from').onchange = el('to').onchange = () => {
   el('custom').hidden = el('range').value !== 'custom';
-  render(); sync();
+  render();
 };
 el('cash').onclick = () => {
   const who = el('who').value.trim(), value = paise(el('amt').value);
@@ -456,35 +466,91 @@ db = { doc: path => ({ set: async data => {
   localStorage.setItem('data:' + root, JSON.stringify({...saved, [path.split('/').pop()]: data}));
 } }) };
 
+const monthsAgo = n => { const d = new Date(now.getFullYear(), now.getMonth() - n, 1); return `${d.getFullYear()}-${pad(d.getMonth()+1)}`; };
+const loaded = () => JSON.parse(localStorage.getItem('loaded:' + root) || '[]');
+let email = '', expires = 0, pending = null;
+
+// Google's access lasts about an hour. Ask again only when we need to read mail.
+function askGoogle(options) {
+  if (!window.google) { el('loginmsg').textContent = el('status').textContent = 'Google sign-in did not load. Refresh the page.'; return; }
+  tokenClient ||= google.accounts.oauth2.initTokenClient({client_id: CLIENT_ID, scope: SCOPE, callback: signedIn});
+  tokenClient.requestAccessToken(options);
+}
+function withToken(action) {
+  if (token && Date.now() < expires) return action();
+  pending = action;
+  askGoogle({prompt: '', login_hint: email});
+}
+function openAccount(address) {
+  email = address;
+  root = 'data/users/' + email;
+  const read = (k, empty) => JSON.parse(localStorage.getItem(k + ':' + root) || empty);
+  saved = read('data', '{}'); mail = read('mail', '[]'); unread = read('unread', '[]');
+  el('who_am_i').textContent = saved.profile?.name || email;
+  mcp = gmailAdapter;
+  el('login').hidden = true;
+  el('app').hidden = false;
+  el('sync').disabled = false;
+  el('status').textContent = loaded().length ? 'Showing saved data. Tap Sync for new emails.' : '';
+  render();
+}
 async function signedIn(response) {
   if (!google.accounts.oauth2.hasGrantedAllScopes(response, SCOPE)) {
     el('loginmsg').textContent = 'Please tick the Gmail permission to continue.';
     return;
   }
   token = response.access_token;
+  expires = Date.now() + (Number(response.expires_in) - 60) * 1000;
   try {
-    const email = (await gmail('profile')).emailAddress;
-    root = 'data/users/' + email;
-    saved = JSON.parse(localStorage.getItem('data:' + root) || '{}');
-    mail = JSON.parse(localStorage.getItem('mail:' + root) || '[]');
-    el('who_am_i').textContent = email;
-  } catch (e) { el('loginmsg').textContent = e.message; return; }
-  mcp = gmailAdapter;
-  el('login').hidden = true;
-  el('app').hidden = false;
-  el('sync').disabled = false;
-  render();
-  sync();
+    const address = (await gmail('profile')).emailAddress;
+    if (address !== email) { pending = null; openAccount(address); }
+    localStorage.setItem('session', JSON.stringify({email: address, token, expires}));
+  } catch (e) { el('loginmsg').textContent = el('status').textContent = e.message; return; }
+  const action = pending;
+  pending = null;
+  if (action) action();
+  else if (!loaded().length) el('pick').hidden = false;
 }
 
-el('login').hidden = false;
-// Change VERSION with every update, so you can see which file is live.
-const VERSION = '1.0.3';
-document.querySelectorAll('.ver').forEach(e => e.textContent = 'Version ' + VERSION);
-el('signin').onclick = () => {
-  if (!window.google) { el('loginmsg').textContent = 'Google sign-in did not load. Refresh the page.'; return; }
-  tokenClient ||= google.accounts.oauth2.initTokenClient({client_id: CLIENT_ID, scope: SCOPE, callback: signedIn});
-  tokenClient.requestAccessToken({prompt: 'select_account'});
+const loadMonths = n => {
+  if (!(n >= 1 && n <= 60)) return;
+  el('pick').hidden = true;
+  withToken(() => sync(monthsAgo(Math.floor(n) - 1), monthsAgo(0)));
 };
-el('signout').onclick = () => location.reload();
+document.querySelectorAll('[data-months]').forEach(b => b.onclick = () => loadMonths(+b.dataset.months));
+el('loadn').onclick = () => loadMonths(+el('nmonths').value);
+
+for (const id of ['fm', 'tm']) MONTHS.slice(1).forEach((m, i) => el(id).add(new Option(m, pad(i+1))));
+for (const id of ['fy', 'ty']) for (let y = now.getFullYear(); y >= now.getFullYear() - 5; y--) el(id).add(new Option(y, y));
+el('fm').value = el('tm').value = pad(now.getMonth()+1);
+el('profilebtn').onclick = () => {
+  el('pmail').textContent = email;
+  el('pname').value = saved.profile?.name || '';
+  el('loaded').textContent = loaded().length ? 'Already loaded: ' + loaded().join(', ') : '';
+  el('profile').hidden = false;
+};
+el('closeprofile').onclick = () => { el('profile').hidden = true; };
+el('savename').onclick = async () => {
+  const name = el('pname').value.trim();
+  await save('profile', {type:'profile', name});
+  el('who_am_i').textContent = name || email;
+};
+el('recover').onclick = () => {
+  const a = el('fy').value + '-' + el('fm').value, b = el('ty').value + '-' + el('tm').value;
+  if (a > b) { el('loaded').textContent = '"From" must be before "To".'; return; }
+  el('profile').hidden = true;
+  withToken(() => sync(a, b));
+};
+
+el('signin').onclick = () => askGoogle({prompt: 'select_account'});
+el('signout').onclick = () => { localStorage.removeItem('session'); location.reload(); };  // saved data stays
+
+const VERSION = '1.0.4';
+document.querySelectorAll('.ver').forEach(e => e.textContent = 'Version ' + VERSION);
+const session = JSON.parse(localStorage.getItem('session') || 'null');
+if (session) {
+  token = session.token; expires = session.expires;
+  openAccount(session.email);
+  if (!loaded().length) el('pick').hidden = false;
+} else el('login').hidden = false;
 </script>
