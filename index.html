@@ -1,0 +1,467 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>My Expenses</title>
+<meta name="claude:search" content="A personal expense tracker that reads bank alert emails from the viewer's own Gmail. Sort spends into categories, add notes and cash spends, and see monthly category totals.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>
+:root{--bg:#fff;--fg:#1a1a1a;--line:#ddd;--accent:#2f6bd6;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#161616;--fg:#eee;--line:#383838;--accent:#6c9cf0;color-scheme:dark}}
+:root[data-theme=dark]{--bg:#161616;--fg:#eee;--line:#383838;--accent:#6c9cf0;color-scheme:dark}
+body{background:var(--bg);color:var(--fg);font-family:system-ui,sans-serif;max-width:600px;margin:0 auto;padding:12px}
+input,select,button{font:inherit;padding:6px 10px;margin:3px 0;max-width:100%;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:18px}
+.card,details.tx{border:1px solid var(--line);border-radius:12px;padding:10px;margin:8px 0;overflow-wrap:anywhere}
+.row{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.center{text-align:center}
+.ring{width:190px;height:190px;border-radius:50%;margin:14px auto;display:grid;place-items:center;background:var(--line)}
+.ring b{background:var(--bg);width:150px;height:150px;border-radius:50%;display:grid;place-items:center;font-size:20px}
+.on{border-color:var(--accent);color:var(--accent)}
+.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px}
+summary{cursor:pointer}
+@keyframes up{from{opacity:0;transform:translateY(14px)}}
+@keyframes grow{from{transform:scaleY(0)}}
+@keyframes spin{from{opacity:0;transform:rotate(-140deg) scale(.85)}}
+@media (prefers-reduced-motion:no-preference){.anim #list>*{animation:up .35s ease-out}.anim .ring{animation:spin .6s ease-out}.anim .bar{transform-origin:bottom;animation:grow .5s ease-out}details[open]>:not(summary){animation:up .25s ease-out}}
+</style>
+<div id="login" class="card center" hidden>
+  <h2>My Expenses</h2>
+  <p>Sign in with Google to read your bank alert emails. Access is read-only.</p>
+  <button id="signin">Sign in with Google</button>
+  <p id="loginmsg"></p>
+</div>
+<div id="app" hidden>
+<div class="row"><small id="who_am_i"></small><button id="signout">Sign out</button></div>
+<div class="row"><button id="prev" aria-label="Previous month">‹</button><select id="mon"></select><select id="year"></select><button id="next" aria-label="Next month">›</button><button id="sync" disabled>Sync</button></div>
+<div><select id="range" aria-label="Date filter"><option value="">Month / year</option><option value="3">Last 3 months</option><option value="6">Last 6 months</option><option value="all">All time</option><option value="custom">Custom dates</option></select>
+<span id="custom" hidden><input type="date" id="from" aria-label="Start date"> <input type="date" id="to" aria-label="End date"></span></div>
+<small id="status">Connecting…</small>
+<div id="home"><div class="center">Spent</div><div class="ring"><b id="total"></b></div>
+<div class="row card"><span>Income</span><b id="income"></b></div>
+<div class="row"><button data-go="tx">Transactions</button><button data-go="cat">Categories</button><button data-go="acc">Accounts</button></div>
+<div class="card" id="daily"></div>
+<h3>Recent transactions</h3></div>
+<div id="all" hidden><p><button data-go="home">← Home</button></p>
+<div class="row"><button data-go="tx">Transactions</button><button data-go="cat">Categories</button><button data-go="mer">Merchants</button><button data-go="acc">Accounts</button></div>
+<select id="fcat"></select> <details class="card"><summary id="acclabel">All accounts</summary><button id="pickall">Select all</button> <button id="picknone">Unselect all</button><div id="accounts"></div></details> <input id="search" placeholder="Search payee or note"> <button id="clear">Clear filters</button>
+<div class="row card"><span>Spends <b id="spends"></b></span><span>Income <b id="income2"></b></span></div></div>
+<div id="pairs"></div>
+<div id="list"></div>
+<details class="card"><summary>＋ Add cash spend or category</summary>
+  <input type="number" id="amt" placeholder="Amount" min="0" step="0.01"> <input id="who" placeholder="Paid to">
+  <input type="date" id="day"> <button id="cash">Add cash</button><br>
+  <input id="newcat" placeholder="New category"> <button id="addcat">Add category</button>
+</details>
+<details class="card"><summary>Unread emails</summary><div id="unread"></div></details>
+</div>
+<script src="https://accounts.google.com/gsi/client"></script>
+<script>
+const BANKS = ['alerts@hdfcbank.bank.in','transactionalert@indusind.com','alerts@axis.bank.in','customernotification@icici.bank.in'];
+const SKIP = 'Transfer (not spend)';
+const BASE = ['Unknown','Food','Fuel','Groceries','Shopping','Bills','Travel','Entertainment','Health','Education','Medicine',SKIP];
+const el = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
+const money = p => '₹' + (p/100).toLocaleString('en-IN',{minimumFractionDigits:2});
+const paise = s => Math.round(Number(String(s).replace(/,/g,''))*100);
+const safe = s => s.replace(/[^a-zA-Z0-9_-]/g,'_').slice(0,150);
+const pad = n => String(n).padStart(2,'0');
+let db, mcp, root, saved = {}, mail = [], unread = [];
+let view = 'home', run = 0;
+const msgs = new Map();
+const COLORS = ['#ef5b63','#e8548f','#24b3c9','#2fbf6b','#8f7cf0','#f0a52b','#7b93a6','#9ccc4a'];
+
+const now = new Date();
+const MONTHS = ['All months','January','February','March','April','May','June','July','August','September','October','November','December'];
+el('mon').innerHTML = MONTHS.map((m,i) => `<option value="${i}">${m}</option>`).join('');
+for (let y = now.getFullYear(); y >= now.getFullYear()-4; y--) el('year').add(new Option(y, y));
+el('mon').value = now.getMonth()+1;
+el('day').value = `${now.getFullYear()}-${pad(now.getMonth()+1)}-${pad(now.getDate())}`;
+const period = () => +el('mon').value ? `${el('year').value}-${pad(el('mon').value)}` : el('year').value;
+const catMap = () => saved.catmap?.map || {};  // old name -> new name, '' when deleted
+const resolve = c => c in catMap() ? catMap()[c] || 'Unknown' : c;
+const picked = new Set();   // unticked accounts
+let lastKey = '', focus = null;           // category or merchant page being viewed
+function range() {
+  const mode = el('range').value, iso = d => `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;
+  if (mode === 'all') return ['0000', '9999'];
+  if (mode === 'custom') return [el('from').value || '0000', el('to').value || '9999'];
+  if (mode) return [iso(new Date(now.getFullYear(), now.getMonth()-mode+1, 1)), iso(now)];
+  return [period(), period() + '~'];
+}
+const inRange = t => { const [a, b] = range(); return t.date >= a && t.date <= b; };
+const cats = () => [...new Set([...BASE, ...Object.values(saved).filter(d => d.type === 'cat').map(d => d.name), ...Object.values(catMap())])].filter(c => c && !(c in catMap()));
+async function changeCategory(from, to) {
+  to = to.trim();
+  if (!db || !from || from === to || ['Unknown','Income',SKIP].includes(from)) return;
+  const map = {...catMap()};
+  delete map[to];
+  for (const k in map) if (map[k] === from) map[k] = to;
+  map[from] = to;
+  await save('catmap', {type:'catmap', map});
+}
+let openId = '', picking = '';
+async function addCategory(value) {
+  const name = value.trim();
+  if (db && name && name in catMap()) {
+    const map = {...catMap()};
+    delete map[name];
+    await save('catmap', {type:'catmap', map});
+  }
+  if (db && name && !cats().includes(name)) await save('cat_' + Date.now(), {type:'cat', name});
+  return name;
+}
+async function save(id, data) {
+  if (id.startsWith('o_')) data = {...saved[id], ...data};  // keep fields not being changed
+  try { await db.doc(root + '/' + id).set(data); saved[id] = data; }
+  catch (e) { el('status').textContent = 'Could not save: ' + e.message; }
+  render();
+}
+
+function parse(text, when) {
+  // HDFC: "Rs.60.00 is debited from your account ending 1234 towards VPA x@bank (SHOP) on 31-12-26"
+  let m = text.match(/Rs\.?\s*([\d,.]+) is debited from your account ending (\d{4}) towards VPA (\S+) \((.+?)\) on (\d\d)-(\d\d)-(\d\d)/i);
+  const ref = text.match(/reference no\.?:?\s*(\d+)/i);
+  if (m && ref) return {id:'upi_'+ref[1], date:`20${m[7]}-${m[6]}-${m[5]}`, time:when, paise:paise(m[1]),
+    payee:m[4], key:(m[3]+'|'+m[4]).toLowerCase(), method:'HDFC A/c '+m[2]};
+  // IndusInd: "Credit Card ending 1234 for INR 224.96 on 24-12-2026 07:00:52 pm at Shop is Approved"
+  m = text.match(/IndusInd Bank Credit Card ending (\d{4}) for INR ([\d,.]+) on (\d\d)-(\d\d)-(\d{4}) (\d\d:\d\d:\d\d [ap]m) at (.+?) is Approved/i);
+  if (m) return {id:safe(`card_${m[1]}_${m[2]}_${m[5]}${m[4]}${m[3]}_${m[6]}`), date:`${m[5]}-${m[4]}-${m[3]}`, time:m[6],
+    paise:paise(m[2]), payee:m[7], key:m[7].toLowerCase(), method:'IndusInd Card '+m[1],
+    limit:text.match(/Available Limit: INR ([\d,]+(?:\.\d+)?)/i)?.[1]};
+  // Money received (Axis): "Amount Credited: INR 1.00 Account Number: XX1234 Date & Time: 31-12-26, 16:03:52 IST Transaction Info: UPI/P2A/ref/NAME/.."
+  m = text.match(/Amount Credited:\s*INR ([\d,.]+) Account Number:\s*XX(\d+) Date & Time:\s*(\d\d)-(\d\d)-(\d\d), ([\d:]+) IST Transaction Info:\s*(.+?) Feel free/i);
+  if (m) return {id:safe(`cr_axis_${m[2]}_${m[1]}_${m[3]}${m[4]}${m[5]}_${m[6]}`), date:`20${m[5]}-${m[4]}-${m[3]}`, time:m[6],
+    paise:paise(m[1]), payee:m[7].split('/')[3] || m[7], key:m[7], method:'Axis A/c '+m[2], income:true};
+  // Money received (ICICI): "Account XX123 has been credited with INR 93 on 31-Dec-26. Info: ..."
+  m = text.match(/ICICI Bank Account XX(\d+) has been credited with INR ([\d,.]+) on (\d\d)-([a-z]{3})-(\d\d)\. Info: (.+?)\.(?: |$)/i);
+  if (m) return {id:safe(`cr_icici_${m[1]}_${m[2]}_${m[6]}`), date:`20${m[5]}-${pad('janfebmaraprmayjunjulaugsepoctnovdec'.indexOf(m[4].toLowerCase())/3+1)}-${m[3]}`, time:when,
+    paise:paise(m[2]), payee:m[6], key:m[6], method:'ICICI A/c '+m[1], income:true};
+  return null;
+}
+
+async function call(tool, input) {
+  const r = await mcp.callTool('Gmail', tool, input);
+  return typeof r.payload === 'string' ? JSON.parse(r.payload) : r.payload;
+}
+
+async function sync() {
+  if (!mcp) return;
+  const mine = ++run;
+  el('sync').disabled = true;
+  el('status').textContent = 'Reading emails…';
+  const month = period(), y = +el('year').value, mo = +el('mon').value;
+  // forwarded mail carries the bank address only in its body
+  const from = [...BANKS.map(a => 'from:' + a), ...BANKS.map(a => '"' + a + '"')].join(' ');
+  const [a, b] = range(), day = d => `${d.getFullYear()}/${pad(d.getMonth()+1)}/${pad(d.getDate())}`;
+  let query = `{${from}}`;
+  if (a > '0000') query += ` after:${day(new Date(+a.slice(0,4), (+a.slice(5,7) || 1) - 2, 1))}`;  // include the month before
+  if (b < '9999') {
+    const end = b.endsWith('~') ? new Date(y, mo || 12, 8) : new Date(new Date(b).getTime() + 8*86400000);
+    query += ` before:${day(end)}`;
+  }
+
+  const found = new Map(), missed = [];
+  try {
+    let token;
+    do {
+      const page = await call('search_threads', {query, pageSize:50, ...(token ? {pageToken:token} : {})});
+      for (const thread of page.threads || []) for (const head of thread.messages || []) {
+        const msg = msgs.get(head.id) || await call('get_message', {messageId:head.id});
+        msgs.set(head.id, msg);
+        const sender = (msg.sender || '').toLowerCase();
+        const raw = msg.plaintextBody || '';
+        const forwarded = !BANKS.some(b => sender.includes(b)) && /Forwarded message/i.test(raw) &&
+          BANKS.some(b => new RegExp('From:[^\\n]*' + b.replace(/\./g,'\\.'), 'i').test(raw));
+        if (!forwarded && !BANKS.some(b => sender.includes(b))) continue;
+        const text = raw.replace(/\*(?=Rs|INR)/g,'').replace(/\s+/g,' ');
+        const when = (forwarded && raw.match(/Date:.*?(\d{1,2}:\d\d\s*[ap]m)/i)?.[1]) ||
+          new Date(msg.date).toLocaleTimeString('en-IN',{hour:'2-digit',minute:'2-digit'});
+        const t = parse(text, when);
+        if (t) found.set(t.id, forwarded ? {...t, method:t.method+' (forwarded)'} : t);
+        else if (/debited|spent|credited/i.test(text)) missed.push(msg.subject || text.slice(0,120));
+      }
+      token = page.nextPageToken;
+    } while (token);
+    if (mine !== run) return;
+    mail = [...new Map([...mail, ...found.values()].map(t => [t.id, t])).values()];
+    unread = missed;
+    localStorage.setItem('mail:' + root, JSON.stringify(mail));
+    // On opening, jump to the latest month that has transactions.
+    if (run === 1 && mail.length && !mail.some(t => t.date.startsWith(month))) {
+      const latest = mail.map(t => t.date).sort().pop();
+      el('year').value = +latest.slice(0,4); el('mon').value = +latest.slice(5,7);
+    }
+    el('status').textContent = `${mail.filter(inRange).length} email transactions found.`;
+  } catch (e) {
+    if (mine !== run) return;
+    el('status').textContent = 'Gmail could not be read: ' + e.message + '. Tap Sync to try again.';
+  }
+  el('sync').disabled = false;
+  render();
+}
+
+function render() {
+  const all = cats(), q = el('search').value.toLowerCase(), home = view === 'home';
+  const txns = [...mail, ...Object.values(saved).filter(d => d.type === 'cash')].map(t => ({...t,
+    category: resolve(saved['o_'+t.id]?.category || (t.income ? 'Income' : saved['r_'+safe(t.key)]?.category || 'Unknown')),
+    note: saved['o_'+t.id]?.note || '', tags: saved['o_'+t.id]?.tags || ''}));
+  const keep = (id, list, label) => {
+    const v = el(id).value;
+    el(id).innerHTML = `<option value="">${label}</option>` + list.map(x => `<option ${x===v?'selected':''}>${esc(x)}</option>`).join('');
+  };
+  keep('fcat', all, 'All categories');
+  const methods = [...new Set(txns.map(t => t.method))];
+  el('accounts').innerHTML = methods.map(m => `<label style="display:block;padding:4px"><input type="checkbox" value="${esc(m)}" ${picked.has(m)?'':'checked'}> ${esc(m)}</label>`).join('');
+  el('accounts').querySelectorAll('input').forEach(c => c.onchange = () => { c.checked ? picked.delete(c.value) : picked.add(c.value); render(); });
+  const on = methods.filter(m => !picked.has(m)).length;
+  el('acclabel').textContent = on === methods.length ? 'All accounts' : `${on} of ${methods.length} accounts`;
+  const shown = txns.filter(t => inRange(t) && (home ||
+    (!el('fcat').value || t.category === el('fcat').value) && !picked.has(t.method) &&
+    (t.payee+' '+t.note+' '+t.tags).toLowerCase().includes(q))).sort((a,b) => b.date.localeCompare(a.date));
+  const spends = shown.filter(t => !t.income && t.category !== SKIP);
+  const sum = list => list.reduce((s,t) => s+t.paise, 0), total = sum(spends);
+  el('total').textContent = el('spends').textContent = money(total);
+  el('income').textContent = el('income2').textContent = money(sum(shown.filter(t => t.income && t.category !== SKIP)));
+  el('home').hidden = !home;
+  el('all').hidden = home;
+  document.querySelectorAll('[data-go]').forEach(b => b.classList.toggle('on', b.dataset.go === view));
+  el('unread').innerHTML = unread.map(u => `<p>Unread: ${esc(u)}</p>`).join('');
+
+  const groups = field => Object.entries(Object.groupBy(spends, t => t[field]))
+    .map(([name, list]) => [name, sum(list), list.length]).sort((a,b) => b[1]-a[1]);
+  let at = 0;
+  const slices = groups('category').map(([, p], i) => `${COLORS[i%8]} ${at}% ${at += 100*p/total}%`);
+  const ring = slices.length ? `conic-gradient(${slices})` : 'var(--line)';
+  el('total').parentElement.style.background = ring;
+  // Daily spend bars for the selected month
+  el('daily').hidden = !!el('range').value || !+el('mon').value;
+  const days = Array(new Date(+el('year').value, +el('mon').value, 0).getDate()).fill(0);
+  spends.forEach(t => days[+t.date.slice(8) - 1] += t.paise);
+  const top = Math.max(...days, 1);
+  el('daily').innerHTML = '<small id="dayinfo">Daily spend: tap a bar</small><div style="display:flex;align-items:flex-end;gap:2px;height:90px">' +
+    days.map((p, i) => `<div data-d="${i+1}" style="flex:1;height:100%;display:flex;align-items:flex-end"><div class="bar" style="width:100%;height:${100*p/top}%"></div></div>`).join('') +
+    `</div><div class="row"><small>1</small><small>${days.length}</small></div>`;
+  el('daily').querySelectorAll('[data-d]').forEach(b => b.onclick = () => { el('dayinfo').textContent = `Day ${b.dataset.d}: ${money(days[b.dataset.d - 1])}`; });
+
+  // Likely own-account transfers: same amount out of one account and into another within a day
+  el('pairs').textContent = '';
+  const used = new Set();
+  if (home || view === 'tx') for (const out of shown.filter(t => !t.income && t.category !== SKIP && t.method !== 'Cash')) {
+    const into = txns.find(t => t.income && !used.has(t.id) && t.category !== SKIP && t.paise === out.paise &&
+      t.method !== out.method && Math.abs(new Date(t.date) - new Date(out.date)) <= 86400000 && !saved[safe('x_'+out.id+t.id)]);
+    if (!into) continue;
+    used.add(into.id);
+    const box = document.createElement('div');
+    box.className = 'card';
+    box.innerHTML = `Own transfer? <b>${money(out.paise)}</b><br><small>${esc(out.method)} → ${esc(into.method)}</small><br><button>Yes, a transfer</button> <button>No</button>`;
+    const [yes, no] = box.querySelectorAll('button');
+    yes.onclick = async () => { for (const t of [out, into]) await save('o_'+t.id, {type:'edit', category:SKIP, note:t.note}); };
+    no.onclick = () => save(safe('x_'+out.id+into.id), {type:'nopair'});
+    el('pairs').append(box);
+  }
+  // animate only when the screen changes, not after every save
+  const screen = view + (view === 'page' ? focus.name : '') + range() + mail.length;
+  if (screen !== lastKey) {
+    lastKey = screen;
+    document.body.classList.add('anim');
+    setTimeout(() => document.body.classList.remove('anim'), 700);
+  }
+  el('list').textContent = '';
+  const open = (id, value) => {
+    el('fcat').value = el('search').value = '';
+    picked.clear();
+    methods.forEach(m => { if (m !== value) picked.add(m); });
+    view = 'tx'; render();
+  };
+  const openPage = (field, name) => { focus = {field, name}; view = 'page'; render(); };
+  if (view === 'acc') {
+    for (const name of new Set(shown.map(t => t.method))) {
+      const mine = shown.filter(t => t.method === name && t.category !== SKIP);
+      const card = document.createElement('div');
+      card.className = 'card row';
+      const when = t => t.date + t.time.slice(-2).toLowerCase() + t.time.replace(/^12/, '00');
+      const last = txns.filter(t => t.method === name && t.limit).sort((a, b) => when(b).localeCompare(when(a)))[0];
+      const credit = last ? `<br><small>Available limit ₹${esc(last.limit)} on ${esc(last.date)}</small>` : '';
+      card.innerHTML = `<span>${esc(name)}<br><small>Received ${money(sum(mine.filter(t => t.income)))}</small>${credit}</span><b>Spent ${money(sum(mine.filter(t => !t.income)))}</b>`;
+      card.onclick = () => open('method', name);
+      el('list').append(card);
+    }
+    return;
+  }
+  if (view === 'cat' || view === 'mer') {
+    const rows = groups(view === 'cat' ? 'category' : 'payee');
+    el('list').innerHTML = (view === 'cat' ? `<div class="ring" style="background:${ring}"><b>${money(total)}</b></div>` : '') +
+      (view === 'cat' ? [...rows, ...all.filter(c => !rows.some(r => r[0] === c)).map(c => [c, 0, 0])] : rows).map(([name, p, n], i) => `<div class="card row" data-n="${esc(name)}"><span>${view === 'cat' ? `<i class="dot" style="background:${COLORS[i%8]}"></i>` : ''}${esc(name)}<br><small>${n} spends · ${(total ? 100*p/total : 0).toFixed(1)}%</small></span><b>${money(p)}</b></div>`).join('');
+    el('list').querySelectorAll('[data-n]').forEach(c => c.onclick = () => openPage(view === 'cat' ? 'category' : 'payee', c.dataset.n));
+    if (view === 'cat') {
+      const edit = document.createElement('div');
+      edit.className = 'card';
+      edit.innerHTML = `<select>${all.filter(c => !['Unknown',SKIP].includes(c)).map(c => `<option>${esc(c)}</option>`).join('')}</select> <input placeholder="New name"> <button>Rename</button> <button>Delete</button>`;
+      const [rename, remove] = edit.querySelectorAll('button');
+      const from = edit.querySelector('select'), to = edit.querySelector('input');
+      rename.onclick = () => { if (to.value.trim()) changeCategory(from.value, to.value); };
+      remove.onclick = () => {
+        if (remove.textContent === 'Delete') remove.textContent = 'Tap again to delete';
+        else changeCategory(from.value, '');
+      };
+      from.onchange = () => { remove.textContent = 'Delete'; };
+      el('list').append(edit);
+      const box = document.createElement('div');
+      box.className = 'card';
+      box.innerHTML = '<input placeholder="New category"> <button>＋ Add category</button>';
+      box.querySelector('button').onclick = () => addCategory(box.querySelector('input').value);
+      el('list').prepend(box);
+    }
+    return;
+  }
+  let items = home ? shown.slice(0,5) : shown;
+  if (view === 'page') {
+    items = shown.filter(t => t[focus.field] === focus.name);
+    const end = new Date(Math.min(Date.parse(range()[1].slice(0,10)) || new Date(+el('year').value, (+el('mon').value || 12) - 1, 1), now));
+    const months = [5,4,3,2,1,0].map(k => new Date(end.getFullYear(), end.getMonth()-k, 1));
+    const values = months.map(d => sum(txns.filter(t => !t.income && t.category !== SKIP && !picked.has(t.method) &&
+      t[focus.field] === focus.name && t.date.startsWith(`${d.getFullYear()}-${pad(d.getMonth()+1)}`))));
+    const high = Math.max(...values, 1);
+    const head = document.createElement('div');
+    head.className = 'card';
+    head.innerHTML = `<button>← Back</button> <b>${esc(focus.name)}</b><div style="display:flex;gap:6px;align-items:flex-end;margin-top:8px">` +
+      values.map((v, k) => `<div class="center" style="flex:1"><small>${v ? '₹' + Math.round(v/100).toLocaleString('en-IN') : '0'}</small><div class="bar" style="height:${90*v/high}px"></div><small>${months[k].toLocaleString('en-IN',{month:'short'})}</small></div>`).join('') +
+      '</div><button>Load last 6 months</button>';
+    const [back, load] = head.querySelectorAll('button');
+    back.onclick = () => { view = focus.field === 'category' ? 'cat' : 'mer'; render(); };
+    load.onclick = () => { el('range').value = '6'; el('custom').hidden = true; sync(); };
+    el('list').append(head);
+  }
+  for (const t of items) {
+    const card = document.createElement('details');
+    card.className = 'tx';
+    if (t.category === SKIP) card.style.opacity = '.5';
+    card.innerHTML = `<summary><span class="row"><span>${esc(t.payee)}<br><small>${esc(t.category)}${t.note ? ' · 📝 ' + esc(t.note) : ''}${t.tags ? ' · ' + esc(t.tags) : ''}</small></span><span><b>${t.income?'+':''}${money(t.paise)}</b><br><small>${esc(t.date)}</small></span></span></summary>
+      <small>${esc(t.time)} · ${esc(t.method)}</small><br>
+      <button class="pick">Category: ${esc(t.category)} ▾</button>
+      <div class="chips" ${picking === t.id ? '' : 'hidden'}>${all.map(c => `<button data-c="${esc(c)}" class="${c===t.category?'on':''}">${esc(c)}</button>`).join(' ')}<br><input class="new" placeholder="New category"> <button class="make">Add and select</button></div>
+      <input class="note" placeholder="Note" value="${esc(t.note)}"> <input class="tags" placeholder="Tags, e.g. trip office" value="${esc(t.tags)}">`;
+    card.open = openId === t.id;
+    card.querySelector('summary').onclick = () => { openId = card.open ? '' : t.id; };
+    const note = card.querySelector('.note'), chips = card.querySelector('.chips');
+    const choose = async category => {
+      if (!db || !category) return;
+      picking = ''; openId = t.id;
+      await save('o_'+t.id, {type:'edit', category, note:note.value});
+      if (!t.income) await save('r_'+safe(t.key), {type:'rule', category});
+    };
+    card.querySelector('.pick').onclick = () => { chips.hidden = !chips.hidden; picking = chips.hidden ? '' : t.id; };
+    chips.querySelectorAll('[data-c]').forEach(b => b.onclick = () => choose(b.dataset.c));
+    card.querySelector('.make').onclick = async () => {
+      openId = picking = t.id;
+      choose(await addCategory(card.querySelector('.new').value));
+    };
+    card.querySelector('.tags').onchange = e => {
+      const tags = e.target.value.split(/[\s,#]+/).filter(Boolean).map(w => '#' + w).join(' ');
+      save('o_'+t.id, {type:'edit', tags});
+    };
+    note.onchange = () => save('o_'+t.id, {type:'edit', category:saved['o_'+t.id]?.category || '', note:note.value});
+    el('list').append(card);
+  }
+}
+
+const reload = () => { el('range').value = ''; el('custom').hidden = true; render(); sync(); };
+const step = by => {
+  let m = (+el('mon').value || now.getMonth()+1) + by, y = +el('year').value;
+  if (m < 1) { m = 12; y--; }
+  if (m > 12) { m = 1; y++; }
+  if (![...el('year').options].some(o => +o.value === y)) return;
+  el('mon').value = m; el('year').value = y;
+  reload();
+};
+el('prev').onclick = () => step(-1);
+el('next').onclick = () => step(1);
+el('mon').onchange = el('year').onchange = reload;
+['fcat','search'].forEach(id => el(id).oninput = render);
+document.querySelectorAll('[data-go]').forEach(b => b.onclick = () => { view = b.dataset.go; render(); });
+el('sync').onclick = sync;
+el('clear').onclick = () => { el('fcat').value = el('search').value = ''; picked.clear(); render(); };
+el('pickall').onclick = () => { picked.clear(); render(); };
+el('picknone').onclick = () => { el('accounts').querySelectorAll('input').forEach(c => picked.add(c.value)); render(); };
+el('range').onchange = el('from').onchange = el('to').onchange = () => {
+  el('custom').hidden = el('range').value !== 'custom';
+  render(); sync();
+};
+el('cash').onclick = () => {
+  const who = el('who').value.trim(), value = paise(el('amt').value);
+  if (!db || !who || !(value > 0) || !el('day').value) return;
+  const id = 'cash_' + Date.now();
+  save(id, {type:'cash', id, date:el('day').value, time:'', paise:value, payee:who, key:who.toLowerCase(), method:'Cash'});
+  el('who').value = el('amt').value = '';
+};
+el('addcat').onclick = () => {
+  const name = el('newcat').value.trim();
+  addCategory(name);
+  el('newcat').value = '';
+};
+// ----- Google sign-in and Gmail (read-only) -----
+const CLIENT_ID = 'PASTE_YOUR_CLIENT_ID.apps.googleusercontent.com';
+const SCOPE = 'https://www.googleapis.com/auth/gmail.readonly';
+let token = '', tokenClient;
+
+async function gmail(path, params = {}) {
+  const r = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/${path}?${new URLSearchParams(params)}`,
+    {headers: {Authorization: 'Bearer ' + token}});
+  if (r.status === 401) throw new Error('Your sign-in expired. Sign out and sign in again.');
+  if (!r.ok) throw new Error('Gmail error ' + r.status);
+  return r.json();
+}
+const decode = data => new TextDecoder().decode(
+  Uint8Array.from(atob(data.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0)));
+function body(part, type) {
+  if (part.mimeType === type && part.body?.data) return decode(part.body.data);
+  for (const child of part.parts || []) { const found = body(child, type); if (found) return found; }
+  return '';
+}
+// Gives the rest of the app the same two calls it already uses.
+const gmailAdapter = {
+  async callTool(_, tool, input) {
+    if (tool === 'search_threads') {
+      const r = await gmail('messages', {q: input.query, maxResults: 100, ...(input.pageToken ? {pageToken: input.pageToken} : {})});
+      return {payload: {threads: [{messages: r.messages || []}], nextPageToken: r.nextPageToken}};
+    }
+    const m = await gmail('messages/' + input.messageId, {format: 'full'});
+    const header = n => m.payload.headers.find(h => h.name.toLowerCase() === n)?.value || '';
+    const html = body(m.payload, 'text/html');
+    const text = body(m.payload, 'text/plain') ||
+      new DOMParser().parseFromString(html.replace(/<(br|\/p|\/div|\/tr)[^>]*>/gi, '$&\n'), 'text/html').body.textContent;
+    return {payload: {sender: header('from'), subject: header('subject'), date: Number(m.internalDate), plaintextBody: text}};
+  }
+};
+// Saved data stays in this browser, separately for each Gmail address.
+db = { doc: path => ({ set: async data => {
+  localStorage.setItem('data:' + root, JSON.stringify({...saved, [path.split('/').pop()]: data}));
+} }) };
+
+async function signedIn(response) {
+  if (!google.accounts.oauth2.hasGrantedAllScopes(response, SCOPE)) {
+    el('loginmsg').textContent = 'Please tick the Gmail permission to continue.';
+    return;
+  }
+  token = response.access_token;
+  try {
+    const email = (await gmail('profile')).emailAddress;
+    root = 'data/users/' + email;
+    saved = JSON.parse(localStorage.getItem('data:' + root) || '{}');
+    mail = JSON.parse(localStorage.getItem('mail:' + root) || '[]');
+    el('who_am_i').textContent = email;
+  } catch (e) { el('loginmsg').textContent = e.message; return; }
+  mcp = gmailAdapter;
+  el('login').hidden = true;
+  el('app').hidden = false;
+  el('sync').disabled = false;
+  render();
+  sync();
+}
+
+el('login').hidden = false;
+el('signin').onclick = () => {
+  if (!window.google) { el('loginmsg').textContent = 'Google sign-in did not load. Refresh the page.'; return; }
+  tokenClient ||= google.accounts.oauth2.initTokenClient({client_id: CLIENT_ID, scope: SCOPE, callback: signedIn});
+  tokenClient.requestAccessToken({prompt: 'select_account'});
+};
+el('signout').onclick = () => location.reload();
+</script>
