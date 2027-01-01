@@ -22,15 +22,15 @@ summary{cursor:pointer}
 @keyframes spin{from{opacity:0;transform:rotate(-140deg) scale(.85)}}
 @media (prefers-reduced-motion:no-preference){.anim #list>*{animation:up .35s ease-out}.anim .ring{animation:spin .6s ease-out}.anim .bar{transform-origin:bottom;animation:grow .5s ease-out}details[open]>:not(summary){animation:up .25s ease-out}}
 </style>
+<div class="center"><small class="ver">Version 1.0.2</small></div>
 <div id="login" class="card center" hidden>
   <h2>My Expenses</h2>
   <p>Sign in with Google to read your bank alert emails. Access is read-only.</p>
   <button id="signin">Sign in with Google</button>
   <p id="loginmsg"></p>
-  <small class="ver"></small>
 </div>
 <div id="app" hidden>
-<div class="row"><small id="who_am_i"></small><small class="ver"></small><button id="signout">Sign out</button></div>
+<div class="row"><small id="who_am_i"></small><button id="signout">Sign out</button></div>
 <div class="row"><button id="prev" aria-label="Previous month">‹</button><select id="mon"></select><select id="year"></select><button id="next" aria-label="Next month">›</button><button id="sync" disabled>Sync</button></div>
 <div><select id="range" aria-label="Date filter"><option value="">Month / year</option><option value="3">Last 3 months</option><option value="6">Last 6 months</option><option value="all">All time</option><option value="custom">Custom dates</option></select>
 <span id="custom" hidden><input type="date" id="from" aria-label="Start date"> <input type="date" id="to" aria-label="End date"></span></div>
@@ -53,6 +53,7 @@ summary{cursor:pointer}
 </details>
 <details class="card"><summary>Unread emails</summary><div id="unread"></div></details>
 </div>
+<div class="center"><small class="ver">Version 1.0.2</small></div>
 <script src="https://accounts.google.com/gsi/client"></script>
 <script>
 const BANKS = ['alerts@hdfcbank.bank.in','transactionalert@indusind.com','alerts@axis.bank.in','customernotification@icici.bank.in'];
@@ -185,11 +186,6 @@ async function sync() {
     mail = [...new Map([...mail, ...found.values()].map(t => [t.id, t])).values()];
     unread = missed;
     localStorage.setItem('mail:' + root, JSON.stringify(mail));
-    // On opening, jump to the latest month that has transactions.
-    if (run === 1 && mail.length && !mail.some(t => t.date.startsWith(month))) {
-      const latest = mail.map(t => t.date).sort().pop();
-      el('year').value = +latest.slice(0,4); el('mon').value = +latest.slice(5,7);
-    }
     el('status').textContent = `${mail.filter(inRange).length} email transactions found.`;
   } catch (e) {
     if (mine !== run) return;
@@ -460,8 +456,8 @@ async function signedIn(response) {
 
 el('login').hidden = false;
 // Change VERSION with every update, so you can see which file is live.
-const VERSION = '1.0.1';
-document.querySelectorAll('.ver').forEach(e => e.textContent = `Version ${VERSION} · client …${CLIENT_ID.split('.')[0].slice(-6)}`);
+const VERSION = '1.0.2';
+document.querySelectorAll('.ver').forEach(e => e.textContent = 'Version ' + VERSION);
 el('signin').onclick = () => {
   if (!window.google) { el('loginmsg').textContent = 'Google sign-in did not load. Refresh the page.'; return; }
   tokenClient ||= google.accounts.oauth2.initTokenClient({client_id: CLIENT_ID, scope: SCOPE, callback: signedIn});
